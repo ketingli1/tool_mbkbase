@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MBKBase Phenotype Downloader</title>
+  <style>
+    :root {
+      --bg: #f3efe6;
+      --ink: #1f1a12;
+      --accent: #d34b2a;
+      --panel: #fff7e1;
+      --muted: #6a5a44;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Merriweather", "Georgia", serif;
+      background: linear-gradient(135deg, #f3efe6 0%, #f7f1d6 50%, #f1e4c2 100%);
+      color: var(--ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 40px 16px;
+    }
+    .card {
+      width: min(720px, 100%);
+      background: var(--panel);
+      border: 2px solid #d2c3a4;
+      border-radius: 16px;
+      padding: 28px;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.1);
+      position: relative;
+      overflow: hidden;
+    }
+    .card:before {
+      content: "";
+      position: absolute;
+      top: -40px;
+      right: -40px;
+      width: 140px;
+      height: 140px;
+      background: radial-gradient(circle, #e9b88f 0%, rgba(233,184,143,0) 70%);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      letter-spacing: 0.5px;
+    }
+    p {
+      margin: 0 0 18px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    label {
+      display: block;
+      font-weight: bold;
+      margin-bottom: 8px;
+    }
+    input {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid #cdbb9f;
+      background: #fffdf6;
+      font-size: 14px;
+    }
+    .actions {
+      margin-top: 16px;
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      padding: 12px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      cursor: pointer;
+      transition: transform 0.1s ease;
+    }
+    button:active {
+      transform: translateY(1px);
+    }
+    .status {
+      margin-top: 12px;
+      font-size: 14px;
+      color: var(--muted);
+      min-height: 20px;
+    }
+    .progress-wrap {
+      margin-top: 10px;
+      width: 100%;
+      height: 10px;
+      background: #e6d7b7;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #d34b2a 0%, #f1a13a 100%);
+      transition: width 0.3s ease;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>MBKBase 表型下载器</h1>
+    <p>抓取目标分页表格全部数据并导出 Excel（xlsx）。</p>
+
+    <label for="url">目标页面</label>
+    <input id="url" value="https://www.mbkbase.org/rice/phenotype/byTraitName/Germ/LBL" />
+
+    <div class="actions">
+      <button id="download">下载 xlsx</button>
+    </div>
+
+    <div class="status" id="status"></div>
+    <div class="progress-wrap" id="progressWrap" aria-hidden="true">
+      <div class="progress-bar" id="progressBar"></div>
+    </div>
+  </div>
+
+  <script>
+    const btn = document.getElementById('download');
+    const status = document.getElementById('status');
+    const progressWrap = document.getElementById('progressWrap');
+    const progressBar = document.getElementById('progressBar');
+
+    function setProgress(current, total) {
+      if (!total) {
+        progressBar.style.width = '0%';
+        return;
+      }
+      const pct = Math.min(100, Math.round((current / total) * 100));
+      progressBar.style.width = pct + '%';
+    }
+
+    btn.addEventListener('click', async () => {
+      status.textContent = '正在创建任务...';
+      progressWrap.setAttribute('aria-hidden', 'false');
+      btn.disabled = true;
+      try {
+        const url = document.getElementById('url').value.trim();
+        const start = await fetch('/api/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url })
+        });
+        if (!start.ok) {
+          const data = await start.json().catch(() => ({}));
+          throw new Error(data.detail || '任务创建失败');
+        }
+        const { job_id } = await start.json();
+        status.textContent = '正在抓取分页数据...';
+
+        let done = false;
+        while (!done) {
+          await new Promise(r => setTimeout(r, 1200));
+          const stat = await fetch(`/api/status/${job_id}`);
+          if (!stat.ok) {
+            const data = await stat.json().catch(() => ({}));
+            throw new Error(data.detail || '状态查询失败');
+          }
+          const info = await stat.json();
+          if (info.status === 'error') {
+            throw new Error(info.detail || '抓取失败');
+          }
+          if (info.total_pages > 0) {
+            status.textContent = `正在抓取第 ${info.current_page} / ${info.total_pages} 页...`;
+            setProgress(info.current_page, info.total_pages);
+          }
+          if (info.status === 'done') {
+            done = true;
+          }
+        }
+
+        status.textContent = '正在下载文件...';
+        const resp = await fetch(`/api/result/${job_id}`);
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          throw new Error(data.detail || '下载失败');
+        }
+        const blob = await resp.blob();
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'mbkbase_phenotype.xlsx';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        status.textContent = '下载完成';
+      } catch (e) {
+        status.textContent = '错误: ' + e.message;
+      } finally {
+        btn.disabled = false;
+        progressWrap.setAttribute('aria-hidden', 'true');
+        setProgress(0, 0);
+      }
+    });
+  </script>
+</body>
+</html>
