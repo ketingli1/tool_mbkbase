@@ -91,8 +91,21 @@
       color: var(--muted);
       min-height: 20px;
     }
+    .level {
+      margin-top: 14px;
+      font-size: 14px;
+    }
+    .level-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .level-name { font-weight: bold; }
+    .level-state { color: var(--muted); overflow-wrap: anywhere; }
+    .level a { color: var(--accent); font-weight: bold; }
     .progress-wrap {
-      margin-top: 10px;
+      margin-top: 6px;
       width: 100%;
       height: 10px;
       background: #e6d7b7;
@@ -110,7 +123,7 @@
 <body>
   <div class="card">
     <h1>MBKBase 表型下载器</h1>
-    <p>抓取目标分页表格全部数据并导出 Excel（xlsx）。</p>
+    <p>抓取性状页面 Germplasm Level 和 Sample Level 的全部数据，有数据的级别各导出一份 Excel（xlsx）。</p>
 
     <label for="url">目标页面</label>
     <input id="url" value="https://www.mbkbase.org/rice/phenotype/byTraitName/Germ/LBL" />
@@ -120,29 +133,86 @@
     </div>
 
     <div class="status" id="status"></div>
-    <div class="progress-wrap" id="progressWrap" aria-hidden="true">
-      <div class="progress-bar" id="progressBar"></div>
-    </div>
+    <div id="levels"></div>
   </div>
 
   <script>
     const btn = document.getElementById('download');
     const status = document.getElementById('status');
-    const progressWrap = document.getElementById('progressWrap');
-    const progressBar = document.getElementById('progressBar');
+    const levelsBox = document.getElementById('levels');
 
-    function setProgress(current, total) {
-      if (!total) {
-        progressBar.style.width = '0%';
-        return;
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text) node.textContent = text;
+      return node;
+    }
+
+    function levelText(level) {
+      switch (level.status) {
+        case 'running':
+          if (!level.total_pages) return '正在抓取...';
+          if (level.current_page >= level.total_pages) return '正在生成文件...';
+          return `正在抓取第 ${level.current_page + 1} / ${level.total_pages} 页...`;
+        case 'done': return `共 ${level.rows.toLocaleString()} 条`;
+        case 'empty': return '没有数据';
+        case 'error': return '下载失败: ' + level.detail;
+        default: return '等待中';
       }
-      const pct = Math.min(100, Math.round((current / total) * 100));
-      progressBar.style.width = pct + '%';
+    }
+
+    function resultLink(jobId, level) {
+      const link = el('a', '', level.filename);
+      link.href = `/api/result/${jobId}/${level.key}`;
+      link.download = level.filename;
+      return link;
+    }
+
+    function renderLevels(jobId, levels) {
+      levelsBox.replaceChildren(...levels.map(level => {
+        const row = el('div', 'level');
+        const head = el('div', 'level-head');
+        const state = el('span', 'level-state', levelText(level));
+        if (level.status === 'done') {
+          state.append(' · ', resultLink(jobId, level));
+        }
+        head.append(el('span', 'level-name', level.label), state);
+        row.append(head);
+        if (level.status === 'running') {
+          const wrap = el('div', 'progress-wrap');
+          const bar = el('div', 'progress-bar');
+          const pct = level.total_pages ? Math.round((level.current_page / level.total_pages) * 100) : 0;
+          bar.style.width = pct + '%';
+          wrap.append(bar);
+          row.append(wrap);
+        }
+        return row;
+      }));
+    }
+
+    function summaryText(levels) {
+      const done = levels.filter(level => level.status === 'done').length;
+      const failed = levels.filter(level => level.status === 'error').length;
+      if (!done && !failed) return '该性状没有可下载的数据';
+      if (!done) return '下载失败';
+      const text = `已生成 ${done} 份文件，如果浏览器没有自动下载，请点击下方文件名`;
+      return failed ? `${text}（有 ${failed} 个级别失败）` : text;
+    }
+
+    async function downloadFiles(jobId, levels) {
+      for (const level of levels.filter(level => level.status === 'done')) {
+        const link = resultLink(jobId, level);
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        // Browsers can drop a second download that starts immediately after the first
+        await new Promise(r => setTimeout(r, 500));
+      }
     }
 
     btn.addEventListener('click', async () => {
       status.textContent = '正在创建任务...';
-      progressWrap.setAttribute('aria-hidden', 'false');
+      levelsBox.replaceChildren();
       btn.disabled = true;
       try {
         const url = document.getElementById('url').value.trim();
@@ -158,47 +228,27 @@
         const { job_id } = await start.json();
         status.textContent = '正在抓取分页数据...';
 
-        let done = false;
-        while (!done) {
+        let info;
+        do {
           await new Promise(r => setTimeout(r, 1200));
           const stat = await fetch(`/api/status/${job_id}`);
           if (!stat.ok) {
             const data = await stat.json().catch(() => ({}));
             throw new Error(data.detail || '状态查询失败');
           }
-          const info = await stat.json();
+          info = await stat.json();
           if (info.status === 'error') {
             throw new Error(info.detail || '抓取失败');
           }
-          if (info.total_pages > 0) {
-            status.textContent = `正在抓取第 ${info.current_page} / ${info.total_pages} 页...`;
-            setProgress(info.current_page, info.total_pages);
-          }
-          if (info.status === 'done') {
-            done = true;
-          }
-        }
+          renderLevels(job_id, info.levels);
+        } while (info.status !== 'done');
 
-        status.textContent = '正在下载文件...';
-        const resp = await fetch(`/api/result/${job_id}`);
-        if (!resp.ok) {
-          const data = await resp.json().catch(() => ({}));
-          throw new Error(data.detail || '下载失败');
-        }
-        const blob = await resp.blob();
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(blob);
-        link.download = 'mbkbase_phenotype.xlsx';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        status.textContent = '下载完成';
+        status.textContent = summaryText(info.levels);
+        await downloadFiles(job_id, info.levels);
       } catch (e) {
         status.textContent = '错误: ' + e.message;
       } finally {
         btn.disabled = false;
-        progressWrap.setAttribute('aria-hidden', 'true');
-        setProgress(0, 0);
       }
     });
   </script>
